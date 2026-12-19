@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import UplotReact from "uplot-react";
 import type uPlot from "uplot";
 import { Eye, EyeOff, RefreshCw } from "lucide-react";
@@ -23,8 +23,9 @@ import {
   smoothByCount,
 } from "./chartData";
 import { latencyHeatColor, lossHeatColor } from "@/utils/metricTone";
+import { trimFixed } from "@/utils/format";
 import { historyChartRangeSeconds, historyCoverageLabel } from "@/utils/historyRange";
-import { reconcilePingMetricStats, resolvePingChartInterval, resolvePingSampleCounts } from "@/utils/pingMetrics";
+import { reconcilePingMetricStats, resolvePingChartInterval, resolvePingLossPercent, resolvePingSampleCounts } from "@/utils/pingMetrics";
 import { usePreferences } from "@/hooks/usePreferences";
 import type { PingRecord, PingTaskStats } from "@/types/komari";
 import type { TimedMetricPoint } from "./chartData";
@@ -103,6 +104,26 @@ const MAX_RENDER_POINTS = 160;
 // 1 即关闭平滑(smoothByCount 对 <=1 原样返回);保留常量便于调参,非削峰模式当前不平滑。
 const SMOOTH_WINDOW_POINTS = 1;
 const SMOOTH_WINDOW_POINTS_PEAK = 13;
+const PLOT_TOP = 28;
+const PLOT_GAP = 8;
+const TIME_AXIS_HEIGHT = 36;
+
+// 两侧都是断点时折线没有线段可画，给孤立样本单独画点。错相采样不算断点。
+function isolatedSampleIndices(series: uPlot.AlignedData[number]) {
+  const indices: number[] = [];
+  let start = -1;
+  let count = 0;
+  for (let i = 0; i <= series.length; i += 1) {
+    if (i === series.length || series[i] === null) {
+      if (count === 1) indices.push(start);
+      count = 0;
+    } else if (series[i] !== undefined) {
+      start = i;
+      count += 1;
+    }
+  }
+  return indices.length ? indices : null;
+}
 
 export function PingChart({
   uuid,
@@ -139,25 +160,25 @@ export function PingChart({
   const navigationRef = useRef(navigation);
   navigationRef.current = navigation;
   const navigationEnabled = Boolean(navigation);
-  const navigationPlugin = useMemo(() => pingNavigationPlugin(() => navigationRef.current), []);
-  const plotRef = useRef<uPlot | null>(null);
+  const cursorSyncKey = useId();
+  const plots = useRef(new Set<uPlot>());
   const onCreate = useCallback((plot: uPlot) => {
-    plotRef.current = plot;
+    plots.current.add(plot);
     const window = navigationRef.current?.window;
     if (window) plot.setScale("x", { min: window.startMs / 1000, max: window.endMs / 1000 });
   }, []);
   const onDelete = useCallback((plot: uPlot) => {
-    if (plotRef.current === plot) plotRef.current = null;
+    plots.current.delete(plot);
   }, []);
   useEffect(() => {
-    if (navigation && plotRef.current) {
-      plotRef.current.setScale("x", { min: navigation.window.startMs / 1000, max: navigation.window.endMs / 1000 });
+    if (!navigation) return;
+    for (const plot of plots.current) {
+      plot.setScale("x", { min: navigation.window.startMs / 1000, max: navigation.window.endMs / 1000 });
     }
   }, [navigation]);
   const [hiddenTasks, setHiddenTasks] = useState<Set<number>>(new Set());
   const [connectNulls, setConnectNulls] = useState(false);
   const [cutPeak, setCutPeak] = useState(false);
-  const chartRef = useRef<uPlot.AlignedData>([[]]);
   const [tooltip, setTooltip] = useState<ChartTooltipState>({
     show: false,
     left: 0,
@@ -198,8 +219,6 @@ export function PingChart({
     () => new Map(tasks.map((task, index) => [task.id, colorForSeries(index, tasks.length)] as const)),
     [tasks],
   );
-  const taskKeySet = useMemo(() => new Set(tasks.map((task) => String(task.id))), [tasks]);
-  const taskKeys = useMemo(() => tasks.map((task) => String(task.id)), [tasks]);
   const taskIndexById = useMemo(
     () => new Map(tasks.map((task, index) => [task.id, index] as const)),
     [tasks],
@@ -241,6 +260,8 @@ export function PingChart({
   const chart = useMemo(() => {
     if (!data?.records.length || !tasks.length) return null;
     const pointMap = new Map<number, TimedMetricPoint>();
+    const taskKeys = tasks.map((task) => String(task.id));
+    const lossKeys = taskKeys.map((key) => `loss:${key}`);
     const taskIntervals = tasks
       .map((task) => task.interval)
       .filter((value): value is number => typeof value === "number" && value > 0);
@@ -254,16 +275,26 @@ export function PingChart({
       detectedInterval,
     );
     const tolerance = Math.min(6, Math.max(0.8, fallbackInterval * 0.25));
+    const intervals = new Map<string, number>();
+    tasks.forEach((task, index) => {
+      const interval = resolvePingChartInterval(data.intervalSeconds, task.interval, fallbackInterval);
+      intervals.set(taskKeys[index], interval);
+      intervals.set(lossKeys[index], interval);
+    });
 
     // 升序游标把邻近任务采样合并到同一时间锚点，保持 O(n)。
     let lastAnchor = Number.NEGATIVE_INFINITY;
     for (const { record, time } of sortedRecords) {
-      if (!taskKeySet.has(String(record.task_id))) continue;
-      const anchor = time - lastAnchor <= tolerance ? lastAnchor : time;
+      const index = taskIndexById.get(record.task_id);
+      if (index == null) continue;
+      // 只合并不同线路的邻近采样，避免下一次成功覆盖刚刚发生的丢包。
+      const previous = pointMap.get(lastAnchor);
+      const anchor = time - lastAnchor <= tolerance && previous?.[lossKeys[index]] == null ? lastAnchor : time;
       if (anchor === time) lastAnchor = time;
       const current = pointMap.get(anchor) ?? { time: anchor };
-      // 0 是亚毫秒成功，负值才表示丢包。
-      current[String(record.task_id)] = record.value >= 0 ? record.value : null;
+      const loss = resolvePingLossPercent(record);
+      current[taskKeys[index]] = record.value >= 0 && loss < 100 ? record.value : null;
+      current[lossKeys[index]] = loss;
       pointMap.set(anchor, current);
     }
 
@@ -272,33 +303,38 @@ export function PingChart({
       chartPoints = cutPeakValues(chartPoints, taskKeys);
     }
     chartPoints = insertMetricGapSentinels(chartPoints, {
-      intervals: new Map(
-        tasks.map((task) => [
-          String(task.id),
-          resolvePingChartInterval(data.intervalSeconds, task.interval, fallbackInterval),
-        ] as const),
-      ),
+      intervals,
       defaultInterval: fallbackInterval,
       matchToleranceRatio: 0.25,
     });
     const times = chartPoints.map((point) => point.time);
     // undefined 表示错相采样，null 表示真实断点。
-    const perTask = taskKeys.map((taskKey) =>
+    const perTask = [...taskKeys, ...lossKeys].map((taskKey) =>
       chartPoints.map((point) => point[taskKey]),
     );
 
-    const reduced = downsampleAligned(times, perTask, navigationEnabled ? 2000 : MAX_RENDER_POINTS, !cutPeak);
+    const reduced = downsampleAligned(
+      times,
+      perTask,
+      navigationEnabled ? 2000 : MAX_RENDER_POINTS,
+      !cutPeak,
+      // 保留丢包变化两侧的原始值。连续相同的丢包率仍可降采样。
+      (index) => lossKeys.some((key) => {
+        const loss = chartPoints[index][key];
+        return loss != null && loss > 0 &&
+          (chartPoints[index - 1]?.[key] !== loss || chartPoints[index + 1]?.[key] !== loss);
+      }),
+    );
     const smoothed = smoothByCount(
-      reduced.perTask,
+      reduced.perTask.slice(0, tasks.length),
       cutPeak ? SMOOTH_WINDOW_POINTS_PEAK : SMOOTH_WINDOW_POINTS,
     );
 
-    return [reduced.times, ...smoothed] as uPlot.AlignedData;
-  }, [cutPeak, data, navigationEnabled, sortedRecords, taskKeySet, taskKeys, tasks]);
-
-  useEffect(() => {
-    if (chart) chartRef.current = chart;
-  }, [chart]);
+    return {
+      latency: [reduced.times, ...smoothed] as uPlot.AlignedData,
+      loss: [reduced.times, ...reduced.perTask.slice(tasks.length)] as uPlot.AlignedData,
+    };
+  }, [cutPeak, data, navigationEnabled, sortedRecords, taskIndexById, tasks]);
 
   const requestedXRange = useMemo(() => navigationEnabled ? null : historyChartRangeSeconds(data), [data, navigationEnabled]);
   const optionHours = navigationEnabled ? 90 * 24 : hours;
@@ -316,7 +352,7 @@ export function PingChart({
     };
   }, [data, tasks]);
   const coverageLabel = useMemo(() => {
-    const times = chart?.[0];
+    const times = chart?.latency[0];
     if (!times?.length) return null;
     return historyCoverageLabel(coverageMeta, times[0], times[times.length - 1]);
   }, [chart, coverageMeta]);
@@ -327,7 +363,7 @@ export function PingChart({
     let max = Number.NEGATIVE_INFINITY;
     for (let index = 0; index < tasks.length; index += 1) {
       if (!visibleTaskIds.has(tasks[index].id)) continue;
-      const series = chart[index + 1] as Array<number | null | undefined> | undefined;
+      const series = chart.latency[index + 1];
       if (!series) continue;
       for (const value of series) {
         if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
@@ -345,22 +381,36 @@ export function PingChart({
     return [Math.max(0, min - pad), max + pad];
   }, [chart, tasks, visibleTaskIds]);
 
-  const baseOptions = useMemo<Omit<uPlot.Options, "width" | "height"> | null>(() => {
+  const lossMax = useMemo(() => {
+    if (!chart) return 1;
+    let peak = 0;
+    tasks.forEach((task, index) => {
+      if (!visibleTaskIds.has(task.id)) return;
+      for (const value of chart.loss[index + 1]) {
+        if (value != null && value > peak) peak = value;
+      }
+    });
+    return [1, 2, 5, 10, 20, 50, 100].find((limit) => peak <= limit) ?? 100;
+  }, [chart, tasks, visibleTaskIds]);
+
+  const baseOptions = useMemo(() => {
     if (!chart) return null;
     const { grid, text } = getAxisColors(isDark);
+    // 两张图共享时间列，uPlot 同步游标后只由上图维护一份提示。
     const tooltipHooks = buildChartTooltipHooks({
-      dataRef: chartRef,
+      dataRef: { current: chart.latency },
       rangeHours: optionHours,
-      estimatedWidth: 196,
+      estimatedWidth: 256,
       setTooltip,
       buildRows: (idx) =>
         visibleTasks
           .map((task) => {
             const taskIndex = taskIndexById.get(task.id) ?? 0;
-            const raw = chartRef.current[taskIndex + 1]?.[idx] as number | null | undefined;
+            const raw = chart.latency[taskIndex + 1]?.[idx];
             return {
               label: taskLabels.get(task.id) ?? `任务 #${task.id}`,
               raw: typeof raw === "number" && Number.isFinite(raw) ? raw : null,
+              loss: chart.loss[taskIndex + 1]?.[idx],
               color: taskColors.get(task.id) ?? colorForSeries(taskIndex, tasks.length),
             };
           })
@@ -369,16 +419,20 @@ export function PingChart({
             if (b.raw == null) return -1;
             return b.raw - a.raw;
           })
-          .map(({ label, raw, color }) => ({
-            label,
-            value: raw == null ? "—" : `${raw.toFixed(1)} ms`,
-            color,
-          })),
+          .map(({ label, raw, loss, color }) => {
+            const latencyText = raw == null ? "—" : `${raw.toFixed(1)} ms`;
+            const lossText = loss == null ? "—" : `${trimFixed(loss, 2)}%`;
+            return { label, value: `${latencyText} · ${lossText}`, color };
+          }),
     });
-    return {
-      padding: [10, 14, 12, 2],
-      cursor: { drag: { x: !navigationEnabled, y: false, setScale: !navigationEnabled } },
-      plugins: navigationEnabled ? [navigationPlugin] : [],
+    const optionsFor = (isLoss: boolean): Omit<uPlot.Options, "width" | "height"> => ({
+      padding: [PLOT_TOP, 14, isLoss ? 0 : PLOT_GAP, 2],
+      cursor: {
+        y: false,
+        sync: { key: cursorSyncKey, scales: ["x", null] },
+        drag: { x: !navigationEnabled, y: false, setScale: !navigationEnabled },
+      },
+      plugins: navigationEnabled ? [pingNavigationPlugin(() => navigationRef.current)] : [],
       legend: { show: false },
       scales: {
         x: navigationEnabled
@@ -389,15 +443,16 @@ export function PingChart({
           : requestedXRange
           ? { time: true, auto: false, range: () => requestedXRange }
           : { time: true },
-        y: { auto: false, range: yRange },
+        y: { auto: false, range: isLoss ? [0, lossMax] : yRange },
       },
       axes: [
         {
           stroke: text,
           grid: { stroke: grid, width: 1 },
-          ticks: { stroke: grid },
-          size: 36,
+          ticks: { stroke: grid, show: isLoss },
+          size: isLoss ? TIME_AXIS_HEIGHT : 0,
           values: (plot, splits) => {
+            if (!isLoss) return [];
             const window = navigationRef.current?.window;
             const axisHours = window ? (window.endMs - window.startMs) / HISTORY_HOUR_MS : optionHours;
             return createTimeAxisFormatter(axisHours)(plot, splits);
@@ -408,7 +463,10 @@ export function PingChart({
           grid: { stroke: grid, width: 1 },
           ticks: { stroke: grid },
           size: 54,
-          values: (_self, splits) => splits.map((value) => (value === 0 ? "" : `${Math.round(value)} ms`)),
+          ...(isLoss && { splits: () => [0, lossMax / 4, lossMax / 2, lossMax * 3 / 4, lossMax] }),
+          values: (_self, splits) => splits.map((value) =>
+            isLoss ? `${trimFixed(value, 2)}%` : value === 0 ? "" : `${Math.round(value)} ms`,
+          ),
         },
       ],
       series: [
@@ -417,29 +475,45 @@ export function PingChart({
           label: taskLabels.get(task.id) ?? `任务 #${task.id}`,
           stroke: taskColors.get(task.id) ?? colorForSeries(index, tasks.length),
           width: 1.7,
-          spanGaps: connectNulls,
+          spanGaps: !isLoss && connectNulls,
           show: !hiddenTasks.has(task.id),
-          points: { show: false },
+          points: {
+            show: false,
+            size: 5,
+            filter: isolatedSampleIndices((isLoss ? chart.loss : chart.latency)[index + 1]),
+          },
         })),
       ],
       hooks: {
         init: [
           (u) => {
             u.root.setAttribute("role", "img");
-            u.root.setAttribute("aria-label", `Ping 延迟历史图表，共 ${tasks.length} 条线路`);
+            u.root.setAttribute("aria-label", `Ping ${isLoss ? "丢包率" : "延迟"}历史图表，共 ${visibleTasks.length} 条线路`);
+            if (!isLoss) {
+              u.root.style.setProperty("--ping-cursor-gap", `${PLOT_TOP + PLOT_GAP}px`);
+              tooltipHooks.onInit(u);
+            }
           },
-          tooltipHooks.onInit,
         ],
-        destroy: [tooltipHooks.onDestroy],
-        setCursor: [tooltipHooks.onSetCursor],
+        destroy: isLoss ? [] : [(u) => {
+          tooltipHooks.onDestroy(u);
+          setTooltip((prev) => prev.show ? { ...prev, show: false } : prev);
+        }],
+        setCursor: isLoss ? [] : [tooltipHooks.onSetCursor],
       },
-    };
-  }, [chart, connectNulls, hiddenTasks, isDark, navigationEnabled, navigationPlugin, optionHours, requestedXRange, taskColors, taskIndexById, taskLabels, tasks, visibleTasks, yRange]);
+    });
+    return { latency: optionsFor(false), loss: optionsFor(true) };
+  }, [chart, connectNulls, cursorSyncKey, hiddenTasks, isDark, lossMax, navigationEnabled, optionHours, requestedXRange, taskColors, taskIndexById, taskLabels, tasks, visibleTasks, yRange]);
 
-  const options = useMemo<uPlot.Options | null>(
-    () => (baseOptions ? { ...baseOptions, width: w, height: h } : null),
-    [baseOptions, w, h],
-  );
+  const options = useMemo(() => {
+    if (!baseOptions) return null;
+    const latencyHeight = h - PLOT_TOP - PLOT_GAP;
+    const lossHeight = Math.round(latencyHeight * 35 / 65);
+    return {
+      latency: { ...baseOptions.latency, width: w, height: h },
+      loss: { ...baseOptions.loss, width: w, height: PLOT_TOP + lossHeight + TIME_AXIS_HEIGHT },
+    };
+  }, [baseOptions, w, h]);
 
   const taskStats = useMemo(() => {
     const grouped = new Map<number, PingRecord[]>();
@@ -578,13 +652,13 @@ export function PingChart({
           label="削峰平滑"
           active={cutPeak}
           onToggle={() => setCutPeak((value) => !value)}
-          title="对尖峰值做轻度平滑，仅影响图线显示"
+          title="只平滑延迟曲线，保留原始丢包率"
         />
         <SwitchToggle
           label="断点连线"
           active={connectNulls}
           onToggle={() => setConnectNulls((value) => !value)}
-          title="关闭：超过采样周期及时间容差的缺采样和丢包保留断点；开启：跨过这些空缺连线。缺采样不等同于已确认离线，聚合桶内的短时中断可能无法显示。"
+          title="开启后延迟曲线跨过缺采样和丢包连线。丢包率曲线始终保留缺采样断点。"
         />
         <button type="button" className="instance-toggle-button" onClick={toggleAll}>
           {hiddenTasks.size === 0 ? <EyeOff size={14} aria-hidden /> : <Eye size={14} aria-hidden />}
@@ -604,8 +678,8 @@ export function PingChart({
 
       <p className="instance-ping-window-hint">
         {connectNulls
-          ? "已开启断点连线，曲线会跨过缺采样和丢包，不能据此判断持续在线。"
-          : "曲线空白表示缺采样或丢包，不等同于已确认离线；聚合桶内的短时中断可能无法显示，可尝试缩小时间范围查看。"}
+          ? "延迟曲线已跨过缺采样和丢包连线，不能据此判断持续在线。丢包率曲线保留缺采样断点。"
+          : "延迟曲线空白表示缺采样或丢包。丢包率曲线空白表示缺采样，100% 表示该时段探测全部失败。"}
       </p>
 
       <div className="instance-ping-tasks">
@@ -651,16 +725,20 @@ export function PingChart({
         })}
       </div>
 
-      <div ref={chartSizeRef} className={`instance-uplot-wrap is-large${navigationEnabled ? " is-navigable" : ""}`}>
+      <div ref={chartSizeRef} className={`instance-uplot-wrap instance-ping-plots is-large${navigationEnabled ? " is-navigable" : ""}`}>
         {chart && options && visibleTasks.length > 0 ? (
           <>
-            <UplotReact
-              key={`${uuid}-${navigationEnabled ? "window" : hours}-${cutPeak ? "smooth" : "raw"}-${connectNulls ? "span" : "gap"}`}
-              options={options}
-              data={chart}
-              onCreate={onCreate}
-              onDelete={onDelete}
-            />
+            {(["latency", "loss"] as const).map((metric) => (
+              <div className="instance-ping-plot" key={`${uuid}-${metric}`}>
+                <span className="instance-panel-subhead">{metric === "latency" ? "延迟" : "丢包率"}</span>
+                <UplotReact
+                  options={options[metric]}
+                  data={chart[metric]}
+                  onCreate={onCreate}
+                  onDelete={onDelete}
+                />
+              </div>
+            ))}
             <ChartTooltip tooltip={tooltip} />
           </>
         ) : (

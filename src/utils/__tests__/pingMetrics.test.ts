@@ -4,6 +4,7 @@ import {
   mergePingMetricSeries,
   pingTasksFromMetricStats,
   reconcilePingMetricStats,
+  resolvePingLossPercent,
   resolvePingSampleCounts,
   resolvePingChartInterval,
   PING_LATENCY_METRIC,
@@ -66,6 +67,21 @@ describe("resolvePingChartInterval", () => {
   it("uses the 7-day rollup interval instead of splitting points by the raw task cadence", () => {
     expect(resolvePingChartInterval(15 * 60, 60)).toBe(15 * 60);
     expect(resolvePingChartInterval(undefined, 60)).toBe(60);
+  });
+});
+
+describe("resolvePingLossPercent", () => {
+  it("keeps reported precision and bounds the chart and sample counts consistently", () => {
+    expect(resolvePingLossPercent({ value: 25, loss: 1.25 })).toBe(1.25);
+    expect(resolvePingLossPercent({ value: 25, loss: -1 })).toBe(0);
+    expect(resolvePingLossPercent({ value: -1, loss: 101 })).toBe(100);
+    expect(resolvePingSampleCounts({ value: -1, loss: 101, count: 5 }).lost).toBe(5);
+  });
+
+  it("distinguishes sub-millisecond successes from lost probes on legacy records", () => {
+    expect(resolvePingLossPercent({ value: 0, loss: null })).toBe(0);
+    expect(resolvePingLossPercent({ value: -1 })).toBe(100);
+    expect(resolvePingLossPercent({ value: -1, loss: Number.NaN })).toBe(100);
   });
 });
 

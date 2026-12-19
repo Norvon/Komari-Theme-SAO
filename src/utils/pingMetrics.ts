@@ -26,6 +26,14 @@ function seriesKey(client: string, taskId: number) {
   return `${client}\u0000${taskId}`;
 }
 
+/** 聚合记录已是百分比。旧接口单次探测中，0 表示亚毫秒成功，负值才是丢包。 */
+export function resolvePingLossPercent(sample: Pick<PingRecord, "value" | "loss">) {
+  if (typeof sample.loss === "number" && Number.isFinite(sample.loss)) {
+    return Math.max(0, Math.min(100, sample.loss));
+  }
+  return sample.value < 0 ? 100 : 0;
+}
+
 export function resolvePingSampleCounts(
   sample: Pick<PingRecord, "value" | "count" | "loss">,
 ) {
@@ -33,13 +41,7 @@ export function resolvePingSampleCounts(
     typeof sample.count === "number" && Number.isFinite(sample.count) && sample.count > 0
       ? Math.max(1, Math.round(sample.count))
       : 1;
-  const reportedLoss = sample.loss;
-  const lost =
-    typeof reportedLoss === "number" && Number.isFinite(reportedLoss)
-      ? Math.min(total, Math.max(0, Math.round((reportedLoss / 100) * total)))
-      : sample.value < 0
-        ? total
-        : 0;
+  const lost = Math.round((resolvePingLossPercent(sample) / 100) * total);
   return { total, lost, valid: total - lost };
 }
 

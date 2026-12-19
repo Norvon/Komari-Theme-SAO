@@ -337,6 +337,19 @@ describe("insertMetricGapSentinels — three-state ping semantics", () => {
 });
 
 describe("downsampleAligned", () => {
+  it("keeps original times and all series in marked buckets, including gaps", () => {
+    const out = downsampleAligned(
+      [0, 10, 40, 41, 42, 80, 90],
+      [[10, 12, null, 20, 24, 30, 32], [0, 0, 100, undefined, 5, 0, 0]],
+      3,
+      false,
+      (index) => index === 3,
+    );
+    expect(out.times).toEqual([5, 40, 41, 42, 85]);
+    expect(out.perTask[0]).toEqual([11, null, 20, 24, 31]);
+    expect(out.perTask[1]).toEqual([0, 100, undefined, 5, 0]);
+  });
+
   it("keeps a real null break even when the same bucket also contains numeric samples", () => {
     const out = downsampleAligned(
       [0, 10, 20, 30],

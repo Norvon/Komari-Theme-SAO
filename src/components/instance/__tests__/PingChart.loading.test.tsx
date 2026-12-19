@@ -125,12 +125,75 @@ describe("Ping progressive rendering", () => {
 
     const markup = renderToStaticMarkup(<PingChart uuid="node-a" hours={24} />);
     const props = chartMock.mock.calls[0][0] as ComponentProps<typeof UplotReact>;
+    const loss = chartMock.mock.calls[1][0] as ComponentProps<typeof UplotReact>;
 
     expect(props.options.series[1].spanGaps).toBe(false);
     expect(props.data[0]).toEqual([start / 1000, start / 1000 + intervalSeconds, start / 1000 + intervalSeconds * 2]);
     expect(props.data[1]).toEqual([20, null, 20]);
+    expect(loss.data[0]).toBe(props.data[0]);
+    expect(loss.data[1]).toEqual([0, null, 0]);
+    expect(loss.options.series[1].points?.filter).toEqual([0, 2]);
     expect(markup).toContain("曲线空白表示缺采样或丢包");
     expect(markup).not.toContain("小空缺始终自动桥接");
+  });
+
+  it("shares one time axis and cursor but keeps per-line loss separate from latency", () => {
+    const start = Date.parse("2026-10-10T00:00:00Z") / 1000;
+    const sample = data.records[0];
+    recordsMock.mockReturnValue({ data: {
+      ...data, tasks: [task, { ...task, id: 8, name: "线路 B" }], records: [
+        { ...sample, time: start, value: 0 },
+        { ...sample, time: start + 3, task_id: 8, value: 12, count: 40, loss: 2.5 },
+        { ...sample, time: start + 60, value: -1, loss: null },
+        { ...sample, time: start + 90, task_id: 8, value: 15 },
+        { ...sample, time: start + 120, value: 23, count: 5, loss: 20 },
+      ],
+    }, refetch: vi.fn() });
+
+    renderToStaticMarkup(<PingChart uuid="node-a" hours={24} />);
+    const [latency, loss] = chartMock.mock.calls.map(([props]) => props as ComponentProps<typeof UplotReact>);
+
+    expect(latency.data[0]).toBe(loss.data[0]);
+    expect(latency.data[1]).toEqual([0, null, null, 23]);
+    expect(loss.data[1]).toEqual([0, 100, undefined, 20]);
+    expect(loss.data[2]).toEqual([2.5, null, 0, undefined]);
+    expect(loss.options.scales?.y.range).toEqual([0, 100]);
+    expect(latency.options.axes?.[0].size).toBe(0);
+    expect(loss.options.axes?.[0].size).toBeGreaterThan(0);
+    expect(loss.options.cursor?.sync).toEqual(latency.options.cursor?.sync);
+    expect(loss.options.cursor?.sync?.scales).toEqual(["x", null]);
+    expect(loss.options.series.map((line) => line.stroke)).toEqual(latency.options.series.map((line) => line.stroke));
+  });
+
+  it("keeps a small reported percentage visible even without a sample count", () => {
+    recordsMock.mockReturnValue({ data: {
+      ...data, records: [{ ...data.records[0], loss: 1.25 }],
+    }, refetch: vi.fn() });
+    renderToStaticMarkup(<PingChart uuid="node-a" hours={24} />);
+    const loss = chartMock.mock.calls[1][0] as ComponentProps<typeof UplotReact>;
+
+    expect(loss.data[1]).toEqual([1.25]);
+    expect(loss.options.scales?.y.range).toEqual([0, 2]);
+    expect(loss.options.series[1].points?.filter).toEqual([0]);
+  });
+
+  it("does not discard short loss events or shift their timestamps when reducing a dense window", () => {
+    const start = Date.parse("2026-10-10T00:00:00Z") / 1000;
+    const records = Array.from({ length: 800 }, (_, index) => ({
+      ...data.records[0], time: start + index * 60, value: index === 400 ? -1 : 20,
+    }));
+    records.push({ ...data.records[0], time: start + 400 * 60 + 1 });
+    recordsMock.mockReturnValue({ data: { ...data, records }, refetch: vi.fn() });
+    renderToStaticMarkup(<PingChart uuid="node-a" hours={24} />);
+    const [latency, loss] = chartMock.mock.calls.map(([props]) => props as ComponentProps<typeof UplotReact>);
+    const peak = loss.data[0].indexOf(start + 400 * 60);
+
+    expect(loss.data[0].length).toBeLessThan(records.length);
+    expect(peak).toBeGreaterThan(0);
+    expect(loss.data[1][peak]).toBe(100);
+    expect(latency.data[1][peak]).toBeNull();
+    expect(loss.data[1][peak + 1]).toBe(0);
+    expect(latency.data[1][peak + 1]).toBe(20);
   });
 
   it("keeps normal aggregate buckets connected without mistaking the task interval for the bucket interval", () => {

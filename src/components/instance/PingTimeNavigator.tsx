@@ -103,7 +103,7 @@ export function PingTimeNavigator({ navigation }: { navigation: PingChartNavigat
       <div className="instance-ping-window-label instance-ping-window-hint">
         <span>{formatPingWindowTime(domain.startMs)}</span><span>{formatPingWindowTime(domain.endMs)}</span>
       </div>
-      <p className="instance-ping-window-hint">拖动选区平移，两端调整时长；主图可拖动、滚轮缩放，双击回到最近 1 天。</p>
+      <p className="instance-ping-window-hint">拖动选区平移，两端调整时长。上下图均可拖动平移、滚轮缩放，双击回到最近 1 天。</p>
     </div>
   );
 }

@@ -367,11 +367,13 @@ const PEAK_PRESERVE_SPIKE_RATIO = 0.3;
 // preservePeaks=false（默认）：桶内取均值——平滑，但单点尖峰会被均值吞掉。
 // preservePeaks=true：平坦桶仍取均值（基线干净），但桶内极值偏离均值超过 PEAK_PRESERVE_SPIKE_RATIO
 //   时输出该极值——让真实尖峰/突降穿透降采样显示出来（配合关闭额外滑动平均使用）。
+// keepRaw 命中的桶按原始时间展开，此时 maxPoints 限制桶数，输出点数可能更多。
 export function downsampleAligned(
   times: number[],
   perTask: Array<Array<number | null | undefined>>,
   maxPoints: number,
   preservePeaks = false,
+  keepRaw?: (index: number) => boolean,
 ): { times: number[]; perTask: Array<Array<number | null | undefined>> } {
   const length = times.length;
   if (length <= maxPoints || maxPoints <= 0) return { times, perTask };
@@ -385,6 +387,7 @@ export function downsampleAligned(
   const seriesCount = perTask.length;
   const timeSum = new Array<number>(maxPoints).fill(0);
   const timeCount = new Array<number>(maxPoints).fill(0);
+  const rawBuckets = new Set<number>();
   const valueSum = perTask.map(() => new Array<number>(maxPoints).fill(0));
   const valueCount = perTask.map(() => new Array<number>(maxPoints).fill(0));
   const nullCount = perTask.map(() => new Array<number>(maxPoints).fill(0));
@@ -402,6 +405,10 @@ export function downsampleAligned(
     else if (bucket >= maxPoints) bucket = maxPoints - 1;
     timeSum[bucket] += times[i];
     timeCount[bucket] += 1;
+    if (keepRaw && (rawBuckets.has(bucket) || keepRaw(i))) {
+      rawBuckets.add(bucket);
+      continue;
+    }
     for (let s = 0; s < seriesCount; s += 1) {
       const value = perTask[s][i];
       if (typeof value === "number" && Number.isFinite(value)) {
@@ -417,8 +424,18 @@ export function downsampleAligned(
 
   const outTimes: number[] = [];
   const outPerTask: Array<Array<number | null | undefined>> = perTask.map(() => []);
+  let end = 0;
   for (let bucket = 0; bucket < maxPoints; bucket += 1) {
     if (timeCount[bucket] === 0) continue; // 跳过没有任何样本的空桶
+    end += timeCount[bucket];
+    // 保留关键样本所在桶的所有原始列，避免时间偏移或被同桶断点覆盖。
+    if (rawBuckets.has(bucket)) {
+      for (let i = end - timeCount[bucket]; i < end; i += 1) {
+        outTimes.push(times[i]);
+        for (let s = 0; s < seriesCount; s += 1) outPerTask[s].push(perTask[s][i]);
+      }
+      continue;
+    }
     outTimes.push(timeSum[bucket] / timeCount[bucket]);
     for (let s = 0; s < seriesCount; s += 1) {
       if (nullCount[s][bucket] > 0) {

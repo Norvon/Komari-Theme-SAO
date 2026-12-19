@@ -1651,6 +1651,31 @@
   margin-top: 16px;
 }
 
+.instance-ping-plot {
+  position: relative;
+}
+
+.instance-ping-plot .instance-panel-subhead {
+  position: absolute;
+  top: 0;
+  left: 2px;
+}
+
+.instance-ping-plot .u-cursor-x {
+  height: calc(100% + var(--ping-cursor-gap, 0px));
+}
+
+.instance-ping-plots .instance-chart-tooltip {
+  width: min(256px, 100% - 20px);
+  max-width: none;
+}
+
+.instance-ping-plots .instance-chart-tooltip-row span:nth-child(2) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .instance-ping-navigator {
   margin: 20px 14px 0 54px;
 }
